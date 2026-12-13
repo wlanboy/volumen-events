@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from enum import IntEnum
 from typing import Any
 
@@ -89,8 +89,7 @@ def parse_time(value: str | None) -> datetime | None:
     if not value:
         return None
     try:
-        # fromisoformat() only accepts a trailing "Z" since Python 3.11.
-        return datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
+        return datetime.fromisoformat(value)
     except ValueError:
         return None
 
@@ -104,7 +103,7 @@ class Event:
     last_seen: datetime | None
 
     @classmethod
-    def from_obj(cls, ev: Obj) -> "Event":
+    def from_obj(cls, ev: Obj) -> Event:
         series: dict[str, Any] = ev.get("series") or {}
         meta = ev.get("metadata", {})
         last = (
@@ -172,7 +171,7 @@ def _pod_ready_since(pod: Obj) -> datetime | None:
     status = pod.get("status", {})
     phase = status.get("phase")
     if phase == "Succeeded":
-        return datetime.min.replace(tzinfo=timezone.utc)
+        return datetime.min.replace(tzinfo=UTC)
     if phase != "Running":
         return None
     started: list[datetime] = []
@@ -183,7 +182,39 @@ def _pod_ready_since(pod: Obj) -> datetime | None:
                 started.append(t)
         elif "terminated" not in state:
             return None
-    return max(started, default=datetime.min.replace(tzinfo=timezone.utc))
+    return max(started, default=datetime.min.replace(tzinfo=UTC))
+
+
+class _Findings:
+    """Findings of one namespace, created on first use."""
+
+    def __init__(self) -> None:
+        self.by_key: dict[tuple[str, str], Finding] = {}
+
+    def get(self, kind: str, name: str) -> Finding:
+        return self.by_key.setdefault((kind, name), Finding(kind, name))
+
+    def lookup(self, kind: str, name: str) -> Finding | None:
+        return self.by_key.get((kind, name))
+
+
+def _default_storageclass(storageclasses: dict[str, Obj]) -> str | None:
+    for name, sc in storageclasses.items():
+        annotations = sc["metadata"].get("annotations") or {}
+        if annotations.get("storageclass.kubernetes.io/is-default-class") == "true":
+            return name
+    return None
+
+
+def _consumers(pods: list[Obj]) -> dict[str, list[str]]:
+    """Claim name -> pods that use it and are not finished."""
+    consumers: dict[str, list[str]] = {}
+    for pod in pods:
+        if pod.get("status", {}).get("phase") in ("Succeeded", "Failed"):
+            continue
+        for claim in _claims_of_pod(pod):
+            consumers.setdefault(claim, []).append(pod["metadata"]["name"])
+    return consumers
 
 
 def analyze(
@@ -192,36 +223,32 @@ def analyze(
     since: timedelta | None = None,
     now: datetime | None = None,
 ) -> Report:
-    now = now or datetime.now(timezone.utc)
-    findings: dict[tuple[str, str], Finding] = {}
+    now = now or datetime.now(UTC)
+    findings = _Findings()
+    _check_pvcs(snap, findings, grace, now)
+    _check_pvs(snap, findings)
+    _check_pods(snap, findings)
+    _collect_events(snap, findings, since, now)
 
-    def finding(kind: str, name: str) -> Finding:
-        return findings.setdefault((kind, name), Finding(kind, name))
-
-    storageclasses = {sc["metadata"]["name"]: sc for sc in snap.storageclasses}
-    default_sc = next(
-        (
-            name
-            for name, sc in storageclasses.items()
-            if sc["metadata"].get("annotations", {}).get("storageclass.kubernetes.io/is-default-class") == "true"
-        ),
-        None,
+    oldest = datetime.min.replace(tzinfo=UTC)
+    for f in findings.by_key.values():
+        f.events.sort(key=lambda e: e.last_seen or oldest, reverse=True)
+    ordered = sorted(
+        (f for f in findings.by_key.values() if f.severity > Severity.OK),
+        key=lambda f: (-f.severity, f.kind, f.name),
     )
-    pvs = {pv["metadata"]["name"]: pv for pv in snap.pvs}
-    pvc_names = {pvc["metadata"]["name"] for pvc in snap.pvcs}
+    return Report(snap.namespace, ordered, list(snap.warnings))
 
-    consumers: dict[str, list[str]] = {}
-    for pod in snap.pods:
-        if pod.get("status", {}).get("phase") in ("Succeeded", "Failed"):
-            continue
-        for claim in _claims_of_pod(pod):
-            consumers.setdefault(claim, []).append(pod["metadata"]["name"])
 
-    # --- PVC status ---
+def _check_pvcs(snap: Snapshot, findings: _Findings, grace: timedelta, now: datetime) -> None:
+    storageclasses = {sc["metadata"]["name"]: sc for sc in snap.storageclasses}
+    default_sc = _default_storageclass(storageclasses)
+    consumers = _consumers(snap.pods)
+
     for pvc in snap.pvcs:
         meta, spec, status = pvc["metadata"], pvc.get("spec", {}), pvc.get("status", {})
         name = meta["name"]
-        f = finding("PersistentVolumeClaim", name)
+        f = findings.get("PersistentVolumeClaim", name)
         phase = status.get("phase", "Unknown")
         f.status = phase
         users = consumers.get(name, [])
@@ -231,7 +258,8 @@ def analyze(
             if users:
                 f.add(Severity.ERROR, f"deletion blocked, still used by pod(s): {', '.join(users)}")
             else:
-                f.add(Severity.ERROR, f"deletion pending, finalizers: {', '.join(meta.get('finalizers') or ['-'])}")
+                finalizers = ", ".join(meta.get("finalizers") or ["-"])
+                f.add(Severity.ERROR, f"deletion pending, finalizers: {finalizers}")
 
         if phase == "Lost":
             f.add(Severity.ERROR, f"bound PersistentVolume {spec.get('volumeName')!r} no longer exists")
@@ -241,7 +269,7 @@ def analyze(
                 sc_name = default_sc
             age = now - (parse_time(meta.get("creationTimestamp")) or now)
             sc = storageclasses.get(sc_name or "")
-            if sc_name and snap.storageclasses and sc is None:
+            if sc_name and snap.storageclasses_loaded and sc is None:
                 f.add(Severity.ERROR, f"StorageClass {sc_name!r} does not exist")
             elif not sc_name:
                 sev = Severity.ERROR if age > grace else Severity.INFO
@@ -255,71 +283,78 @@ def analyze(
             else:
                 f.add(Severity.ERROR, f"still pending after {fmt_age(age)} (StorageClass {sc_name!r})")
         elif phase == "Bound":
-            pv_name = spec.get("volumeName")
-            pv = pvs.get(pv_name or "")
-            if snap.pvs_loaded and pv_name and pv is None:
-                f.add(Severity.ERROR, f"bound PersistentVolume {pv_name!r} not found")
-            elif pv and pv.get("status", {}).get("phase") == "Failed":
-                f.add(Severity.ERROR, f"PersistentVolume {pv_name!r} failed: {pv['status'].get('message', '')}")
+            _check_bound_pvc(snap, f, spec, status)
 
-            for cond in status.get("conditions") or []:
-                if cond.get("status") != "True":
-                    continue
-                ctype = cond.get("type", "")
-                msg = cond.get("message") or ""
-                if ctype in RESIZE_ERROR_CONDITIONS:
-                    f.add(Severity.ERROR, f"{ctype}: {msg}".rstrip(": "))
-                elif ctype == "FileSystemResizePending":
-                    f.add(Severity.WARNING, "filesystem resize pending (pod restart needed)")
-                elif ctype in ("Resizing", "ModifyingVolume"):
-                    f.add(Severity.WARNING, f"{ctype} in progress {msg}".strip())
-                elif ctype == "ModifyVolumeError":
-                    f.add(Severity.ERROR, f"{ctype}: {msg}".rstrip(": "))
-            for res, state in (status.get("allocatedResourceStatuses") or {}).items():
-                if state.endswith("Failed"):
-                    f.add(Severity.ERROR, f"resize of {res}: {state}")
-            requested = parse_quantity(spec.get("resources", {}).get("requests", {}).get("storage"))
-            capacity = parse_quantity(status.get("capacity", {}).get("storage"))
-            if requested and capacity and requested > capacity and not f.issues:
-                f.add(
-                    Severity.WARNING,
-                    f"requested {spec['resources']['requests']['storage']} but capacity is "
-                    f"{status['capacity']['storage']} (resize not completed)",
-                )
 
-    # --- PVs of this namespace ---
+def _check_bound_pvc(snap: Snapshot, f: Finding, spec: Obj, status: Obj) -> None:
+    pv_name = spec.get("volumeName")
+    # A failed PV is reported on the PV itself (see _check_pvs), with the claim in its status.
+    if snap.pvs_loaded and pv_name and not any(pv["metadata"]["name"] == pv_name for pv in snap.pvs):
+        f.add(Severity.ERROR, f"bound PersistentVolume {pv_name!r} not found")
+
+    for cond in status.get("conditions") or []:
+        if cond.get("status") != "True":
+            continue
+        ctype = cond.get("type", "")
+        msg = cond.get("message") or ""
+        if ctype in RESIZE_ERROR_CONDITIONS or ctype == "ModifyVolumeError":
+            f.add(Severity.ERROR, f"{ctype}: {msg}".rstrip(": "))
+        elif ctype == "FileSystemResizePending":
+            f.add(Severity.WARNING, "filesystem resize pending (pod restart needed)")
+        elif ctype in ("Resizing", "ModifyingVolume"):
+            f.add(Severity.WARNING, f"{ctype} in progress {msg}".strip())
+    for res, state in (status.get("allocatedResourceStatuses") or {}).items():
+        if state.endswith("Failed"):
+            f.add(Severity.ERROR, f"resize of {res}: {state}")
+    requested = spec.get("resources", {}).get("requests", {}).get("storage")
+    capacity = status.get("capacity", {}).get("storage")
+    req_bytes, cap_bytes = parse_quantity(requested), parse_quantity(capacity)
+    if req_bytes and cap_bytes and req_bytes > cap_bytes and not f.issues:
+        f.add(Severity.WARNING, f"requested {requested} but capacity is {capacity} (resize not completed)")
+
+
+def _check_pvs(snap: Snapshot, findings: _Findings) -> None:
     for pv in snap.pvs:
         name = pv["metadata"]["name"]
         phase = pv.get("status", {}).get("phase", "Unknown")
         claim = (pv.get("spec", {}).get("claimRef") or {}).get("name")
         if phase == "Failed":
-            f = finding("PersistentVolume", name)
-            f.status = phase
+            f = findings.get("PersistentVolume", name)
+            f.status = f"{phase}, claim: {claim}"
             f.add(Severity.ERROR, pv["status"].get("message") or "volume failed")
         elif phase == "Released":
-            f = finding("PersistentVolume", name)
+            f = findings.get("PersistentVolume", name)
             f.status = phase
             policy = pv.get("spec", {}).get("persistentVolumeReclaimPolicy")
             f.add(Severity.WARNING, f"claim {claim!r} was deleted, volume not reclaimed (policy {policy})")
         elif pv["metadata"].get("deletionTimestamp"):
-            f = finding("PersistentVolume", name)
-            f.status = "Terminating"
+            f = findings.get("PersistentVolume", name)
+            f.status = f"Terminating, claim: {claim}"
             f.add(Severity.WARNING, f"deletion pending, still bound to claim {claim!r}")
 
-    # --- Pods referencing missing claims ---
+
+def _check_pods(snap: Snapshot, findings: _Findings) -> None:
+    pvc_names = {pvc["metadata"]["name"] for pvc in snap.pvcs}
     for pod in snap.pods:
         missing = [c for c in _claims_of_pod(pod) if c not in pvc_names]
         if missing and pod.get("status", {}).get("phase") not in ("Succeeded", "Failed"):
-            f = finding("Pod", pod["metadata"]["name"])
+            f = findings.get("Pod", pod["metadata"]["name"])
             f.status = _pod_status(pod)
             f.add(Severity.ERROR, f"references missing PersistentVolumeClaim(s): {', '.join(missing)}")
 
-    # --- Events ---
+
+def _is_relevant(kind: str, ev: Event) -> bool:
+    if kind in ("PersistentVolumeClaim", "PersistentVolume"):
+        return ev.type != "Normal" or ev.reason in SUSPICIOUS_NORMAL
+    return ev.type != "Normal" and (ev.reason in VOLUME_REASONS or bool(VOLUME_MESSAGE.search(ev.message)))
+
+
+def _collect_events(snap: Snapshot, findings: _Findings, since: timedelta | None, now: datetime) -> None:
     objects: dict[str, dict[str, Obj]] = {
         "PersistentVolumeClaim": {o["metadata"]["name"]: o for o in snap.pvcs},
         "Pod": {o["metadata"]["name"]: o for o in snap.pods},
         "StatefulSet": {o["metadata"]["name"]: o for o in snap.statefulsets},
-        "PersistentVolume": pvs,
+        "PersistentVolume": {o["metadata"]["name"]: o for o in snap.pvs},
     }
     for raw in snap.events:
         involved = raw.get("involvedObject") or raw.get("regarding") or {}
@@ -327,14 +362,7 @@ def analyze(
         ev = Event.from_obj(raw)
         if since and ev.last_seen and now - ev.last_seen > since:
             continue
-
-        if kind in ("PersistentVolumeClaim", "PersistentVolume"):
-            relevant = ev.type != "Normal" or ev.reason in SUSPICIOUS_NORMAL
-        else:
-            relevant = ev.type != "Normal" and (
-                ev.reason in VOLUME_REASONS or bool(VOLUME_MESSAGE.search(ev.message))
-            )
-        if not relevant:
+        if not _is_relevant(kind, ev):
             continue
 
         if kind in objects:
@@ -342,22 +370,19 @@ def analyze(
             # Event of an object that was deleted (or recreated under the same name).
             if obj is None or (involved.get("uid") and involved["uid"] != obj["metadata"].get("uid")):
                 continue
-            if _resolved(kind, obj, ev, findings.get((kind, name))):
+            if _resolved(kind, obj, ev, findings.lookup(kind, name)):
                 continue
 
-        f = finding(kind, name)
+        f = findings.get(kind, name)
         f.events.append(ev)
         if f.severity < Severity.WARNING:
             f.severity = Severity.WARNING
         if not f.status and kind == "Pod":
             f.status = _pod_status(objects["Pod"][name])
-
-    oldest = datetime.min.replace(tzinfo=timezone.utc)
-    for f in findings.values():
-        f.events.sort(key=lambda e: e.last_seen or oldest, reverse=True)
-
-    ordered = sorted((f for f in findings.values() if f.severity > Severity.OK), key=lambda f: (-f.severity, f.kind, f.name))
-    return Report(snap.namespace, ordered, list(snap.warnings))
+        elif not f.status and kind == "PersistentVolume":
+            pv = objects["PersistentVolume"][name]
+            claim = (pv.get("spec", {}).get("claimRef") or {}).get("name")
+            f.status = f"{pv.get('status', {}).get('phase', 'Unknown')}, claim: {claim}"
 
 
 def _resolved(kind: str, obj: Obj, ev: Event, current: Finding | None) -> bool:
