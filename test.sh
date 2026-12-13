@@ -103,8 +103,10 @@ if [[ "${MODE}" == "ok" ]]; then
   exit 0
 fi
 
-NODE="$(kubectl get nodes -l '!node-role.kubernetes.io/control-plane' -o jsonpath='{.items[0].metadata.name}')"
-[[ -z "${NODE}" ]] && NODE="$(kubectl get nodes -o jsonpath='{.items[0].metadata.name}')"
+# items[*] instead of items[0]: an empty list (single-node cluster) must not abort the script.
+NODE="$(kubectl get nodes -l '!node-role.kubernetes.io/control-plane' -o jsonpath='{.items[*].metadata.name}')"
+[[ -z "${NODE}" ]] && NODE="$(kubectl get nodes -o jsonpath='{.items[*].metadata.name}')"
+NODE="${NODE%% *}"
 
 # ---------------------------------------------------------------- cluster-scoped helpers
 step "storage classes"
