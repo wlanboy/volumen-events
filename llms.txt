@@ -1,0 +1,39 @@
+# volumen-events
+
+> Kommandozeilen-Tool, das für einen oder mehrere Kubernetes-Namespaces die letzten Events zu Volume-Fehlern und -Warnungen zeigt und den Status der PVCs, der zugehörigen PVs und der mountenden Pods prüft.
+
+Geprüft werden PVCs in `Lost`, `Pending` oder `Terminating`, Resize-Probleme, PVs des Namespace in `Released` oder `Failed` sowie Pods, die nicht existierende PVCs referenzieren. Dazu kommen volume-bezogene Events an PVCs, PVs, Pods und StatefulSets. Events von gelöschten Objekten und Events, deren Ursache erledigt ist, blendet das Tool aus. Sind alle Volumes in Ordnung, gibt es OK aus.
+
+Voraussetzungen: `kubectl` oder, falls nicht installiert, `oc` im `PATH`. Das Tool ruft den Client auf und nutzt dessen Kubeconfig und Kontext. Python-Abhängigkeiten gibt es keine (`requires-python >= 3.11`). Darf der User keine StatefulSets, StorageClasses oder PVs lesen, läuft das Tool weiter, gibt eine `note:` aus und lässt die betroffenen Prüfungen weg. Unter OpenShift prüft es die Existenz des Projekts, wenn das Namespace-Objekt nicht lesbar ist.
+
+Start im Repo mit `uv run volumen-events -n <namespace>`.
+
+## Dokumentation
+
+- [README](https://github.com/wlanboy/volumen-events/blob/main/README.md): Verwendung, Optionen, Exit-Codes, Prüfungen, Entwicklung und Testumgebung
+
+## Befehle
+
+`volumen-events [-n NS ... | -A] [--cli kubectl|oc] [--context CTX] [--kubeconfig PFAD] [--timeout DUR] [-e N] [--since DUR] [--grace DUR] [-o text|json] [-q] [--version]`
+
+- `-n`, `--namespace NS`: zu prüfender Namespace, mehrfach angebbar. Standard ist der Namespace des aktuellen Kontexts.
+- `-A`, `--all-namespaces`: alle Namespaces prüfen, Namespaces ohne Befund erscheinen nur in der Summe. Schließt `-n` aus.
+- `--cli kubectl|oc`: aufzurufender Client, Standard `kubectl`, sonst `oc`
+- `--context`, `--kubeconfig`: werden an `kubectl` bzw. `oc` durchgereicht
+- `--timeout DUR`: Timeout pro API-Request, Standard `30s`
+- `-e`, `--events N`: Events pro Objekt, `0` = alle, Standard 3
+- `--since DUR`: ältere Events ignorieren
+- `--grace DUR`: so lange gelten Pending-PVCs als „provisioning“, Standard `30s`
+- `-o`, `--output text|json`: Ausgabeformat, Standard `text`
+- `-q`, `--quiet`: INFO-Einträge ausblenden
+- `--version`: Version ausgeben
+
+Dauern werden als Zahl mit optionaler Einheit `s`, `m`, `h` oder `d` angegeben, z. B. `30m`.
+
+Exit-Codes: 0 alle Volumes in Ordnung, 1 Probleme gefunden, 2 Fehler (z. B. Namespace existiert nicht oder `kubectl`/`oc` schlägt fehl oder antwortet nicht rechtzeitig).
+
+## Optional
+
+- [test.sh](https://github.com/wlanboy/volumen-events/blob/main/test.sh): legt Test-PVCs und Pods für gesunde und kaputte Szenarien an (`./test.sh <namespace> [ok]`), getestet auf kind mit `rancher.io/local-path`
+- [uninstall.sh](https://github.com/wlanboy/volumen-events/blob/main/uninstall.sh): entfernt den Test-Namespace und die gelabelten StorageClasses und PVs (`./uninstall.sh <namespace>`)
+- [pyproject.toml](https://github.com/wlanboy/volumen-events/blob/main/pyproject.toml): Projektdaten und Entry Point `volumen-events`
